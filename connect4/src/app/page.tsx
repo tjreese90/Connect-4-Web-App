@@ -2,7 +2,11 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import Head from 'next/head';
 import 'bootstrap/dist/css/bootstrap.min.css';
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import {
+	findWinOrBlock,
+	getAvailableColumns,
+	getMinimaxMove,
+} from './lib/connect4Ai';
 import useSound from 'use-sound';
 import './globals.css';
 
@@ -17,6 +21,28 @@ interface PlayerNames {
 	R: string;
 	Y: string;
 }
+
+const askGemini = async (
+	board: Board,
+	signal: AbortSignal
+): Promise<number | null> => {
+	try {
+		const response = await fetch('/api/ai-move', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ board }),
+			signal,
+		});
+		if (!response.ok) {
+			throw new Error('The AI move request answered ' + response.status);
+		}
+		const { column } = await response.json();
+		return column;
+	} catch (error) {
+		if (!signal.aborted) console.error('Error fetching AI move:', error);
+		return null;
+	}
+};
 
 const ConnectFour: React.FC = () => {
 	const [board, setBoard] = useState<Board>(
@@ -220,151 +246,35 @@ const ConnectFour: React.FC = () => {
 		]
 	);
 
-	const minimax = (
-		newBoard: Board,
-		depth: number,
-		isMaximizing: boolean,
-		alpha: number,
-		beta: number
-	): { col: number; score: number } => {
-		const winner = checkWinner(newBoard);
-		if (winner === 'Y') return { col: -1, score: 100 - depth };
-		if (winner === 'R') return { col: -1, score: depth - 100 };
-		if (newBoard[0].every((cell) => cell !== null) || depth === 0)
-			return { col: -1, score: 0 };
+	const getBestMoveFromAI = useCallback(
+		async (signal: AbortSignal) => {
+			const columns = getAvailableColumns(board);
+			if (columns.length === 0) return;
 
-		let bestMove = { col: -1, score: isMaximizing ? -Infinity : Infinity };
+			let move: number | null = null;
+			if (aiDifficulty === 'hard') move = getMinimaxMove(board);
+			if (aiDifficulty === 'medium') move = findWinOrBlock(board);
+			if (move === null) move = await askGemini(board, signal);
+			// The board changed while Gemini was thinking, so this move is out of date.
+			if (signal.aborted) return;
 
-		for (let col = 0; col < 7; col++) {
-			if (!newBoard[0][col]) {
-				const tempBoard = newBoard.map((row) => row.slice()) as Board;
-				for (let row = 5; row >= 0; row--) {
-					if (!tempBoard[row][col]) {
-						tempBoard[row][col] = isMaximizing ? 'Y' : 'R';
-						const { score } = minimax(
-							tempBoard,
-							depth - 1,
-							!isMaximizing,
-							alpha,
-							beta
-						);
-						tempBoard[row][col] = null;
-
-						if (isMaximizing) {
-							if (score > bestMove.score) {
-								bestMove = { col, score };
-								alpha = Math.max(alpha, score);
-							}
-						} else {
-							if (score < bestMove.score) {
-								bestMove = { col, score };
-								beta = Math.min(beta, score);
-							}
-						}
-
-						if (beta <= alpha) break;
-					}
-				}
-			}
-		}
-
-		return bestMove;
-	};
-
-	const getBestMoveFromAI = useCallback(async () => {
-		const genAI = new GoogleGenerativeAI(
-			process.env.NEXT_PUBLIC_GOOGLE_AI_API_KEY || ''
-		);
-		const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
-
-		const prompt = `You are playing a Connect Four game. The board is represented as a 6x7 grid where each cell can be null, 'R' (for the AI's pieces), or 'Y' (for the opponent's pieces). 
-        Game Rules:
-        1. Players take turns dropping their pieces from the top into one of the seven columns.
-        2. The piece falls straight down, occupying the next available space within the column.
-        3. The objective is to be the first to form a horizontal, vertical, or diagonal line of four of one's own pieces.
-
-        Given the current board state:
-        ${JSON.stringify(board)},
-        determine the best move for the AI to maximize its chances of winning. Respond with a single number (0-6) representing the column where the AI should place its piece.`;
-
-		const aiMove = async () => {
-			try {
-				const result = await model.generateContent(prompt);
-				const text =
-					result.response?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-				const match = text?.match(/\b(\d)\b/);
-				const move = match ? parseInt(match[1], 10) : -1;
-				return move !== -1 && availableCols.includes(move)
-					? move
-					: availableCols[Math.floor(Math.random() * availableCols.length)];
-			} catch (error) {
-				console.error('Error fetching AI move:', error);
-				return availableCols[Math.floor(Math.random() * availableCols.length)];
-			}
-		};
-
-		const easyMove = async () => aiMove();
-
-		const mediumMove = async () => {
-			// AI will try to block player's win or make its own winning move
-			for (const col of availableCols) {
-				const newBoard = board.map((row) => row.slice()) as Board;
-				for (let row = 5; row >= 0; row--) {
-					if (!newBoard[row][col]) {
-						newBoard[row][col] = 'Y';
-						if (checkWinner(newBoard)) {
-							return col;
-						}
-						newBoard[row][col] = 'R';
-						if (checkWinner(newBoard)) {
-							return col;
-						}
-						break;
-					}
-				}
-			}
-			return aiMove();
-		};
-
-		const hardMove = async () => {
-			const move = minimax(board, 5, true, -Infinity, Infinity);
-			return move.col;
-		};
-
-		const availableCols = board[0]
-			.map((col, index) => (col === null ? index : -1))
-			.filter((index) => index !== -1);
-
-		if (availableCols.length === 0) {
-			return;
-		}
-
-		let move;
-		switch (aiDifficulty) {
-			case 'easy':
-				move = await easyMove();
-				break;
-			case 'medium':
-				move = await mediumMove();
-				break;
-			case 'hard':
-				move = await hardMove();
-				break;
-			default:
-				move = await easyMove();
-		}
-
-		handleAIClick(move);
-	}, [board, aiDifficulty, handleAIClick, checkWinner]);
+			// If Gemini can't be reached, play any open column so the game goes on.
+			handleAIClick(move ?? columns[Math.floor(Math.random() * columns.length)]);
+		},
+		[board, aiDifficulty, handleAIClick]
+	);
 
 	useEffect(() => {
 		if (aiEnabled && currentPlayer === 'Y' && isAiTurn) {
-			getBestMoveFromAI();
+			const controller = new AbortController();
+			getBestMoveFromAI(controller.signal);
+			return () => controller.abort();
 		}
 	}, [aiEnabled, currentPlayer, isAiTurn, getBestMoveFromAI]);
 
 	const handleClick = useCallback(
 		(col: number) => {
+			if (aiEnabled && isAiTurn && currentPlayer === 'Y') return;
 			if (!gameStarted) {
 				return;
 			}
